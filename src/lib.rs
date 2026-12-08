@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-fast-user-switching — seat/session graph for FUS.
 //!
 //! Models logind seats→sessions; computes whether a target user can
