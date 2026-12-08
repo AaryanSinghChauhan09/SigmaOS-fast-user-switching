@@ -1,240 +1,198 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-fast-user-switching: fast user switching component model.
+//! SigmaOS-fast-user-switching — seat/session graph for FUS.
 //!
-//! Real implementation: users, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Models logind seats→sessions; computes whether a target user can
+//! start a new graphical session on a seat, and builds
+//! activate-session plans.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct User {
-    pub id: String,
+#[derive(Debug, Clone)]
+pub struct Seat {
     pub name: String,
-    pub kind: String,
-    pub detail: String,
+    pub sessions: Vec<String>, // session ids
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
+#[derive(Debug, Clone)]
+pub struct Session {
     pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+    pub uid: u32,
+    pub user: String,
+    pub seat: Option<String>,
+    pub tty: Option<String>,
+    pub type_: String,
+    pub class: String,
+    pub active: bool,
 }
 
-#[derive(Debug)]
-pub enum FastUserSwitchingError {
-    EmptyUserName,
-    DuplicateUser(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// Parse `loginctl list-seats --no-legend` → seat names.
+pub fn parse_seats(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .collect()
 }
 
-impl fmt::Display for FastUserSwitchingError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyUserName => write!(f, "user name must not be empty"),
-            Self::DuplicateUser(id) => write!(f, "duplicate user {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
-}
-
-impl std::error::Error for FastUserSwitchingError {}
-
-pub struct FastUserSwitching {
-    pub name: String,
-    users: BTreeMap<String, User>,
-    events: BTreeMap<String, Event>,
-}
-
-impl FastUserSwitching {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            users: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
-
-    pub fn add_user(&mut self, item: User) -> Result<(), FastUserSwitchingError> {
-        if item.name.trim().is_empty() {
-            return Err(FastUserSwitchingError::EmptyUserName);
-        }
-        let id = item.id.clone();
-        if self.users.contains_key(&id) {
-            return Err(FastUserSwitchingError::DuplicateUser(id.clone()));
-        }
-        self.users.insert(id, item);
-        Ok(())
-    }
-
-    pub fn user_count(&self) -> usize {
-        self.users.len()
-    }
-
-    pub fn get_user(&self, id: &str) -> Option<&User> {
-        self.users.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), FastUserSwitchingError> {
-        if event.subject.trim().is_empty() {
-            return Err(FastUserSwitchingError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn users(&self) -> impl Iterator<Item = &User> {
-        self.users.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.users.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, FastUserSwitchingError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(FastUserSwitchingError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || FastUserSwitchingError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_user(User {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+/// Parse `loginctl list-sessions --no-legend` extended columns.
+pub fn parse_sessions(text: &str) -> Vec<Session> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            if f.len() < 3 {
+                return None;
             }
+            Some(Session {
+                id: f[0].to_string(),
+                uid: f[1].parse().unwrap_or(0),
+                user: f[2].to_string(),
+                seat: f.get(3).filter(|s| **s != "-").map(|s| s.to_string()),
+                tty: f.get(4).filter(|s| **s != "-").map(|s| s.to_string()),
+                type_: f
+                    .get(5)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                class: f
+                    .get(6)
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                active: f.get(7).is_some_and(|s| *s == "yes"),
+            })
+        })
+        .collect()
+}
+
+/// Build seat→session-id map.
+pub fn seat_map(sessions: &[Session]) -> BTreeMap<String, Vec<String>> {
+    let mut m: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for s in sessions {
+        if let Some(seat) = &s.seat {
+            m.entry(seat.clone()).or_default().push(s.id.clone());
         }
-        Ok(store)
     }
+    m
+}
+
+/// Can `user` start a session on a seat with `seat_sessions`?
+pub fn can_switch(seat_sessions: &[&Session], user: &str, fus_capable: bool) -> bool {
+    if seat_sessions.is_empty() {
+        return true;
+    }
+    if seat_sessions.iter().all(|s| s.user == user) {
+        return true;
+    }
+    fus_capable
+}
+
+/// Pick best seat for `user`: existing session > empty > fus-capable.
+pub fn pick_seat<'a>(
+    seats: &'a [Seat],
+    sessions: &'a [Session],
+    user: &str,
+    fus_capable: &dyn Fn(&str) -> bool,
+) -> Option<&'a Seat> {
+    for seat in seats {
+        if seat
+            .sessions
+            .iter()
+            .any(|id| sessions.iter().any(|s| &s.id == id && s.user == user))
+        {
+            return Some(seat);
+        }
+    }
+    for seat in seats {
+        if seat.sessions.is_empty() {
+            return Some(seat);
+        }
+    }
+    seats.iter().find(|seat| fus_capable(&seat.name))
+}
+
+/// Activate-session argv plan.
+pub fn activate_argv(session_id: &str) -> Vec<String> {
+    vec![
+        "loginctl".into(),
+        "activate-session".into(),
+        session_id.into(),
+    ]
+}
+
+/// Terminate-session argv plan.
+pub fn terminate_argv(session_id: &str) -> Vec<String> {
+    vec![
+        "loginctl".into(),
+        "terminate-session".into(),
+        session_id.into(),
+    ]
+}
+
+/// Graphical sessions only (type=wayland/x11 or class=user + tty).
+pub fn graphical_sessions(sessions: &[Session]) -> Vec<&Session> {
+    sessions
+        .iter()
+        .filter(|s| matches!(s.type_.as_str(), "wayland" | "x11") || s.class == "user")
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_user(id: &str, name: &str) -> User {
-        User {
+    fn sess(id: &str, user: &str, seat: Option<&str>) -> Session {
+        Session {
             id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
+            uid: 1000,
+            user: user.into(),
+            seat: seat.map(str::to_string),
+            tty: None,
+            type_: "wayland".into(),
+            class: "user".into(),
+            active: false,
         }
     }
 
     #[test]
-    fn test_create() {
-        let m = FastUserSwitching::new("FastUserSwitching");
-        assert_eq!(m.name, "FastUserSwitching");
-        assert_eq!(m.user_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn parse_sessions_columns() {
+        let t = "3 1000 alice seat0 tty2 wayland user yes\n4 0 root - - - system no\n";
+        let v = parse_sessions(t);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].seat.as_deref(), Some("seat0"));
+        assert!(v[0].active);
+        assert!(!v[1].active);
     }
 
     #[test]
-    fn test_add_user() {
-        let mut m = FastUserSwitching::new("FastUserSwitching");
-        m.add_user(sample_user("a1", "Alpha")).unwrap();
-        assert_eq!(m.user_count(), 1);
-        assert!(m.get_user("a1").is_some());
+    fn can_switch_rules() {
+        let a = sess("1", "alice", Some("seat0"));
+        let b = sess("2", "bob", Some("seat0"));
+        assert!(can_switch(&[&a], "alice", false));
+        assert!(!can_switch(&[&a], "bob", false));
+        assert!(can_switch(&[&a], "bob", true));
+        assert!(can_switch(&[], "carol", false));
+        let _ = b;
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = FastUserSwitching::new("FastUserSwitching");
-        assert!(m.add_user(sample_user("x", "   ")).is_err());
+    fn pick_seat_prefers_existing() {
+        let s1 = sess("1", "alice", Some("seat0"));
+        let s2 = sess("2", "bob", Some("seat1"));
+        let sessions = vec![s1, s2];
+        let seats = vec![
+            Seat {
+                name: "seat0".into(),
+                sessions: vec!["1".into()],
+            },
+            Seat {
+                name: "seat1".into(),
+                sessions: vec!["2".into()],
+            },
+        ];
+        let seat = pick_seat(&seats, &sessions, "bob", &|_| false).unwrap();
+        assert_eq!(seat.name, "seat1");
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = FastUserSwitching::new("FastUserSwitching");
-        m.add_user(sample_user("x", "One")).unwrap();
-        assert!(m.add_user(sample_user("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = FastUserSwitching::new("FastUserSwitching");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn graphical_filter() {
+        let s = vec![sess("1", "a", None)];
+        assert_eq!(graphical_sessions(&s).len(), 1);
     }
 }

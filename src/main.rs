@@ -1,164 +1,143 @@
-//! SigmaOS-fast-user-switching — CLI over the persistent user store.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! sigmaos-fus — fast user switching CLI.
 //!
-//! Commands:
-//!   user add <id> <name> [kind] [detail]
-//!   user list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_FAST_USER_SWITCHING_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/fast-user-switching.db`.
+//! Usage:
+//!   sigmaos-fus seats|sessions            # inventory
+//!   sigmaos-fus switch <user> [seat]      # plan session for user
+//!   sigmaos-fus activate <session-id> [--yes]
 
-use std::path::PathBuf;
+use fast_user_switching as lib;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use fast_user_switching::{Event, FastUserSwitching, User};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-fast-user-switching: {msg}");
-    ExitCode::FAILURE
-}
-
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-fast-user-switching [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 user add <id> <name> [kind] [detail]\n\
-         \x20 user list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_FAST_USER_SWITCHING_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/fast-user-switching.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/fast-user-switching.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("fast-user-switching.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn fus_capable_default(_seat: &str) -> bool {
+    // seat0/seat1 with logind typically support FUS on systemd ≥v230;
+    // treat all seats as capable unless overridden.
+    true
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: sigmaos-fus <seats|sessions|switch|activate> ...");
+        return ExitCode::from(2);
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match FastUserSwitching::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "user" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_user(User {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+    let yes = args.iter().any(|a| a == "--yes");
+    match args[1].as_str() {
+        "seats" => {
+            let out = std::process::Command::new("loginctl")
+                .args(["list-seats", "--no-legend"])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    for name in lib::parse_seats(&String::from_utf8_lossy(&o.stdout)) {
+                        println!("{name}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                _ => {
+                    eprintln!("loginctl unavailable");
+                    ExitCode::FAILURE
                 }
             }
-            Some("list") => {
-                for it in store.users() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("users: {}", store.user_count());
-            println!("events: {}", store.event_count());
         }
-        _ => usage(),
-    }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
+        "sessions" => {
+            let out = std::process::Command::new("loginctl")
+                .args(["list-sessions", "--no-legend"])
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {
+                    for s in lib::parse_sessions(&String::from_utf8_lossy(&o.stdout)) {
+                        println!(
+                            "{:<4} uid {:<6} {:<12} seat={:?} tty={:?} type={} active={}",
+                            s.id, s.uid, s.user, s.seat, s.tty, s.type_, s.active
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                _ => {
+                    eprintln!("loginctl unavailable");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "switch" => {
+            let Some(user) = args.get(2) else {
+                eprintln!("usage: sigmaos-fus switch <user>");
+                return ExitCode::from(2);
+            };
+            // gather state
+            let seats_out = std::process::Command::new("loginctl")
+                .args(["list-seats", "--no-legend"])
+                .output();
+            let sess_out = std::process::Command::new("loginctl")
+                .args(["list-sessions", "--no-legend"])
+                .output();
+            let (Ok(so), Ok(vo)) = (seats_out, sess_out) else {
+                eprintln!("loginctl unavailable");
+                return ExitCode::FAILURE;
+            };
+            if !so.status.success() || !vo.status.success() {
+                eprintln!("loginctl failed");
+                return ExitCode::FAILURE;
+            }
+            let seat_names = lib::parse_seats(&String::from_utf8_lossy(&so.stdout));
+            let sessions = lib::parse_sessions(&String::from_utf8_lossy(&vo.stdout));
+            let smap = lib::seat_map(&sessions);
+            let seats: Vec<lib::Seat> = seat_names
+                .iter()
+                .map(|n| lib::Seat {
+                    name: n.clone(),
+                    sessions: smap.get(n).cloned().unwrap_or_default(),
+                })
+                .collect();
+            match lib::pick_seat(&seats, &sessions, user, &fus_capable_default) {
+                Some(seat) => {
+                    println!("seat {} selected for {user}", seat.name);
+                    // find session id to activate if exists
+                    if let Some(sid) = seat.sessions.first() {
+                        let argv = lib::activate_argv(sid);
+                        println!("# activate plan: {}", argv.join(" "));
+                        if yes {
+                            let _ = std::process::Command::new(&argv[0])
+                                .args(&argv[1..])
+                                .status();
+                        }
+                    } else {
+                        println!("# seat is free — launch a new session for {user} manually");
+                    }
+                    ExitCode::SUCCESS
+                }
+                None => {
+                    eprintln!("no seat available for {user}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "activate" => {
+            let Some(sid) = args.get(2) else {
+                eprintln!("usage: sigmaos-fus activate <session-id> [--yes]");
+                return ExitCode::from(2);
+            };
+            let argv = lib::activate_argv(sid);
+            if !yes {
+                println!("# plan: {}", argv.join(" "));
+                return ExitCode::SUCCESS;
+            }
+            match std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .status()
+            {
+                Ok(s) if s.success() => ExitCode::SUCCESS,
+                Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: sigmaos-fus <seats|sessions|switch|activate> ...");
+            ExitCode::from(2)
         }
     }
-    ExitCode::SUCCESS
 }
