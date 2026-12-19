@@ -1,6 +1,6 @@
 ---
 name: sigmaos-fast-user-switching-maintenance
-description: Maintain SigmaOS-fast-user-switching (system): fast user switching
+description: "Maintain SigmaOS-fast-user-switching (system): fast user switching"
 ---
 
 # SigmaOS-fast-user-switching Maintenance & Parity Skill
