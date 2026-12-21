@@ -7,7 +7,7 @@ description = "fast user switching"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-fast-user-switching"]
 depends_on = []
 
 [maturity]
