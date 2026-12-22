@@ -4,7 +4,7 @@ fast user switching
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-fast-user-switching`
 - **Maturity:** Implemented
 - **Language:** rust
 
